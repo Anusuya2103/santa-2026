@@ -1,0 +1,16 @@
+# Python artifacts
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.venv/
+.DS_Store
+
+# Regenerable per-puzzle intermediate outputs
+res/
+res3/
+
+# Competition data archive and extracted data (regenerable from the zip)
+santa-2026.zip
+work/
+
+# NOTE: submission.csv (final merged submission) is tracked on purpose.
