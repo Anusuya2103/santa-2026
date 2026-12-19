@@ -74,7 +74,9 @@ def main():
             continue
         if program_is_valid(puzzle, program):
             best[pid] = (n, program)
-    print("scanned %d candidate programs from %d files" % (len(sources), len(paths)))    missing = sorted(set(puzzles) - set(best))
+    print("scanned %d candidate programs from %d files" % (len(sources), len(paths)))
+
+    missing = sorted(set(puzzles) - set(best))
     if missing:
         print("no valid program found for %d puzzles, e.g. %s" % (len(missing), missing[:5]))
         sys.exit(1)
