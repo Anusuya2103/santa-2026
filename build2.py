@@ -41,26 +41,40 @@ def program_is_valid(puzzle, program):
     return err is None and not (puzzle["targets"] - seen_vals)
 
 
+def scan_res3():
+    d = "res3"
+    rows = []
+    if not os.path.isdir(d):
+        return rows
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(d, name), encoding="utf-8") as f:
+            r = json.load(f)
+        rows.append((r["id"], r["program"]))
+    return rows
+
+
 def main():
     puzzles = load_puzzles()
     paths = sorted(glob.glob(os.path.join(CANDIDATE_DIR, "*.csv"))) + sys.argv[1:]
     best = {}  # pid -> (len, program)
+    sources = []
     for path in paths:
         with open(path, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                pid = row["id"]
-                puzzle = puzzles.get(pid)
-                if puzzle is None:
-                    continue
-                program = json.loads(row["program"])
-                n = len(program)
-                if pid in best and n >= best[pid][0]:
-                    continue
-                if program_is_valid(puzzle, program):
-                    best[pid] = (n, program)
-        print("scanned %s" % path)
-
-    missing = sorted(set(puzzles) - set(best))
+                sources.append((row["id"], json.loads(row["program"])))
+    sources.extend(scan_res3())
+    for pid, program in sources:
+        puzzle = puzzles.get(pid)
+        if puzzle is None:
+            continue
+        n = len(program)
+        if pid in best and n >= best[pid][0]:
+            continue
+        if program_is_valid(puzzle, program):
+            best[pid] = (n, program)
+    print("scanned %d candidate programs from %d files" % (len(sources), len(paths)))    missing = sorted(set(puzzles) - set(best))
     if missing:
         print("no valid program found for %d puzzles, e.g. %s" % (len(missing), missing[:5]))
         sys.exit(1)

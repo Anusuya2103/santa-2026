@@ -1,23 +1,24 @@
 #!/usr/bin/env python3
 """Residual-greedy program planner for Santa 2026 - The Elf Calculator.
 
-Per puzzle:
-  1. Build a pool of cheap reachable values (positive ints within
-     value_limit) from the starting registers by cost-bounded BFS over
-     +, -, *, / (exact division), with per-level caps biased toward
-     small constants, divisors of targets and values close below targets.
-  2. Relax a cost/recipe table over targets, where operands may come from
-     the pool, the starts, or other targets (this exploits target
-     clusters: t2 = t1 + small_delta costs one instruction once t1 and
-     the delta exist).
-  3. Re-pick per-target recipes to minimise the shared closure size
-     (instruction count) rather than their isolated cost.
-  4. Emit the straight-line program with a liveness-aware register
-     allocator and verify it with the referee in validate.py.
+Pipeline per puzzle:
+  1. Replay the reference program (best known submission) and lift it to
+     value-level recipes: every produced value gets candidate recipes
+     (op, x, y) whose operands are identified by VALUE, which lets the
+     planner deduplicate repeated computations across the trace.
+  2. Grow a cheap BFS pool of extra values (target-anchored pruning) and
+     add its recipes to the universe as cheaper alternatives.
+  3. Run iterative recipe selection: every needed value repeatedly swaps
+     to the recipe whose operand subtrees minimise the shared closure
+     until a fixpoint, then emit only that closure.
+  4. Emit instructions with a liveness-aware register allocator and verify
+     with the referee.
 
-solve(pid, puzzle_dict) returns {"id", "n", "program"} or None.
+This guarantees every puzzle is solvable (the reference recipes alone
+cover all targets) while folding in strictly cheaper alternatives.
 """
 
+import csv
 import json
 import os
 import sys
@@ -26,25 +27,41 @@ sys.setrecursionlimit(100000)
 
 INF = float("inf")
 
-# depth -> cap on values kept per BFS level
 CAPS4 = {1: 512, 2: 2048, 3: 1536, 4: 1024}
-CAPS5 = {1: 768, 2: 3072, 3: 2560, 4: 1536, 5: 768}
-SMALL = 8192  # "small constant" band used for pool pruning and delta recipes
+CAPS6 = {1: 384, 2: 640, 3: 640, 4: 640, 5: 512, 6: 384}
+SMALL = 8192
 
+
+# ---------------------------------------------------------------- pool BFS
 
 def build_pool(starts, limit, targets, caps):
-    """Cost-bounded BFS value pool. Returns {value: (cost, op, a, b)}.
+    """Cost-bounded BFS pool with target-anchored pruning.
 
-    op is None for starting values. Parents a, b are pool values (or starts)
-    of strictly smaller cost.
+    Returns {value: (cost, op, a, b)}; op None for starts; parents a, b are
+    pool values of strictly smaller cost.
     """
-    tset = list(targets)
+    tlist = list(targets)
     pool = {}
     for v in starts:
         pool[v] = (0, None, None, None)
     levels = {0: list(starts)}
+    allvals = list(starts)
     maxdepth = max(caps)
     for c in range(1, maxdepth + 1):
+        K = set()
+        for t in tlist:
+            for a in allvals:
+                u = t - a
+                if 1 <= u <= limit:
+                    K.add(u)
+                u = t + a
+                if u <= limit:
+                    K.add(u)
+                u = t * a
+                if u <= limit:
+                    K.add(u)
+                if a > 0 and t % a == 0:
+                    K.add(t // a)
         cand = {}
         for l1 in range(0, c):
             l2 = c - 1 - l1
@@ -57,234 +74,252 @@ def build_pool(starts, limit, targets, caps):
             for ia, a in enumerate(A):
                 loopb = A[ia:] if B is None else B
                 for b in loopb:
-                    if a == b:
-                        pass  # a op a is still useful (doubling); allow
                     v = a + b
-                    if v <= limit and v not in pool:
+                    if v <= limit and v not in pool and v != a and v != b:
                         cand.setdefault(v, ("+", a, b))
                     v = a * b
-                    if v <= limit and v not in pool:
+                    if v <= limit and v not in pool and v != a and v != b:
                         cand.setdefault(v, ("*", a, b))
                     if a > b:
                         v = a - b
-                        if v <= limit and v not in pool:
+                        if v not in pool and v != a and v != b:
                             cand.setdefault(v, ("-", a, b))
                     elif b > a:
                         v = b - a
-                        if v <= limit and v not in pool:
+                        if v not in pool and v != a and v != b:
                             cand.setdefault(v, ("-", b, a))
                     if b != 0 and a % b == 0:
                         v = a // b
-                        if v not in pool:
+                        if v not in pool and v != a and v != b:
                             cand.setdefault(v, ("/", a, b))
                     elif a != 0 and b % a == 0:
                         v = b // a
-                        if v not in pool:
+                        if v not in pool and v != a and v != b:
                             cand.setdefault(v, ("/", b, a))
         if not cand:
             continue
-        # prune: keep small constants, divisors of targets, and values just
-        # below a target (delta recipes) first.
+
         def prio(v):
-            if v <= SMALL:
+            if v <= SMALL or v in K:
                 return 0
-            for t in tset:
+            for t in tlist:
                 if t % v == 0:
                     return 0
                 d = t - v
                 if 0 < d <= SMALL:
                     return 0
             return 1
+
         keep0 = [v for v in cand if prio(v) == 0]
         keep1 = [v for v in cand if prio(v) == 1]
         keep0.sort()
         keep1.sort()
         cap = caps.get(c, 512)
         kept = (keep0 + keep1)[:cap]
-        levels[c] = kept
-        for v in kept:
-            op, a, b = cand[v]
-            pool[v] = (c, op, a, b)
+        if kept:
+            levels[c] = kept
+            for v in kept:
+                op, a, b = cand[v]
+                pool[v] = (c, op, a, b)
+            allvals.extend(kept)
     return pool
 
 
-def enumerate_recipes(t, a, cost_of):
-    """Yield (cost, op, x, y) with x op y == t, given operand candidate a."""
-    out = []
-    if a == t:
-        return out
-    ca = cost_of(a)
-    # t = a + b
-    b = t - a
-    cb = cost_of(b)
-    if b >= 1 and cb is not None:
-        out.append((ca + cb + 1, "+", a, b))
-    # t = a - b
-    b = a - t
-    cb = cost_of(b)
-    if b >= 1 and cb is not None:
-        out.append((ca + cb + 1, "-", a, b))
-    # t = b - a
-    b = t + a
-    cb = cost_of(b)
-    if cb is not None:
-        out.append((ca + cb + 1, "-", b, a))
-    # t = a * b
-    if a > 0 and t % a == 0:
-        b = t // a
-        cb = cost_of(b)
-        if b >= 1 and cb is not None:
-            out.append((ca + cb + 1, "*", a, b))
-    # t = a / b
-    if t >= 1 and a % t == 0:
-        b = a // t
-        cb = cost_of(b)
-        if b >= 1 and cb is not None:
-            out.append((ca + cb + 1, "/", a, b))
-    # t = b / a
-    b = t * a
-    cb = cost_of(b)
-    if cb is not None:
-        out.append((ca + cb + 1, "/", b, a))
-    fixed = []
-    for c, op, x, y in out:
-        if x == y == t:
+# ------------------------------------------------------- recipe universe
+
+def ref_recipes(starts, prog, limit):
+    """Lift a reference program to value-level recipes.
+
+    Returns dict value -> list of (op, x, y) in trace order. Operands are
+    identified by the VALUES held in the source registers at that point, so
+    duplicate computations collapse onto the same value key.
+    """
+    val2reg = {}
+    reg2val = {}
+    for i, v in enumerate(starts):
+        val2reg.setdefault(v, i)
+        reg2val[i] = v
+    out = {}
+    for op, a, b, d in prog:
+        x = reg2val.get(a)
+        y = reg2val.get(b)
+        if x is None or y is None:
             continue
-        fixed.append((c, op, x, y))
-    return fixed
+        if op == "+":
+            v = x + y
+        elif op == "-":
+            v = x - y
+        elif op == "*":
+            v = x * y
+        else:
+            if y == 0 or x % y != 0:
+                continue
+            v = x // y
+        if not (1 <= v <= limit):
+            continue
+        lst = out.setdefault(v, [])
+        rec = (op, x, y)
+        if rec not in lst:
+            lst.append(rec)
+        reg2val[d] = v
+        val2reg.setdefault(v, d)
+    return out
 
 
-def relax_targets(targets, pool):
-    """Cost/recipe relaxation over targets; operands may be pool values,
-    starts or other targets. Returns {t: [(cost, op, x, y), ...]} with the
-    best recipes first (bounded list), and the best cost per target."""
-    pool_cost = {v: rec[0] for v, rec in pool.items()}
-    tc = {}
-    for t in targets:
-        tc[t] = pool_cost.get(t, INF)
-    store = {t: [] for t in targets}
-    operands = list(pool.keys()) + list(targets)
-    for _sweep in range(6):
-        changed = False
+def build_universe(pz, ref_prog):
+    """recipes_by_value: value -> ordered list of (op, x, y)."""
+    starts = pz["start"]
+    limit = pz["limit"]
+    targets = [t for t in dict.fromkeys(pz["targets"]) if t not in set(starts)]
+    uni = {}
+    for caps in (CAPS4, CAPS6):
+        pool = build_pool(starts, limit, targets, caps)
+        for v, (_c, op, a, b) in pool.items():
+            if op is None:
+                continue
+            uni.setdefault(v, [])
+            rec = (op, a, b)
+            if rec not in uni[v]:
+                uni[v].append(rec)
+    rr = ref_recipes(starts, ref_prog, limit)
+    for v, lst in rr.items():
+        u = uni.setdefault(v, [])
+        for rec in lst:
+            if rec not in u:
+                u.append(rec)
+    cheap = set(starts) | set(targets)
+    pool6 = build_pool(starts, limit, targets, CAPS6)
+    for v, (c, op, a, b) in pool6.items():
+        if c <= 3:
+            cheap.add(v)
+    return uni, targets, rr, sorted(cheap)
 
-        def cost_of2(v):
-            if v in pool_cost:
-                return pool_cost[v]
-            return tc.get(v, INF)
 
-        for t in targets:
-            best = None
-            for a in operands:
-                ca = cost_of2(a)
-                if ca is INF or a == t:
-                    continue
-                for cand in enumerate_recipes(t, a, cost_of2):
-                    if best is None or cand[0] < best[0]:
-                        best = cand
-            if best is not None and best[0] < tc[t]:
-                tc[t] = best[0]
-                changed = True
-            if best is not None:
-                lst = store[t]
-                if best not in lst:
-                    lst.append(best)
-        if not changed:
-            break
-    for t in targets:
-        store[t].sort(key=lambda r: r[0])
-        store[t] = store[t][:24]
-    return tc, store
+def enrich(uni, values, cheap, limit):
+    """Add one-op completion recipes for `values` using cheap operands.
 
+    For each v and each operand p, any partner q with v = p op q that
+    already exists in the universe yields a recipe of a single
+    instruction, provided both operands' subtrees are already available.
+    This is what turns cluster targets into t2 = t1 + small_delta and
+    collapses long chains into single finishing ops.
+    """
+    for v in values:
+        lst = uni.setdefault(v, [])
+        known = set(lst)
+        for p in cheap:
+            if p == v:
+                continue
+            q = v - p
+            if q >= 1 and q in uni and q != v:
+                rec = ("+", p, q)
+                if rec not in known:
+                    lst.append(rec)
+                    known.add(rec)
+            q = p - v
+            if q >= 1 and q in uni and q != v:
+                rec = ("-", p, q)
+                if rec not in known:
+                    lst.append(rec)
+                    known.add(rec)
+            if p > 0 and v % p == 0:
+                q = v // p
+                if q >= 1 and q in uni and q != v:
+                    rec = ("*", p, q)
+                    if rec not in known:
+                        lst.append(rec)
+                        known.add(rec)
+            q = v * p
+            if q <= limit and q in uni and q != v and q != p:
+                rec = ("/", q, p)
+                if rec not in known:
+                    lst.append(rec)
+                    known.add(rec)
+
+
+# ------------------------------------------------------------ assembling
 
 class Assembler:
-    def __init__(self, pool, targets):
-        self.pool = pool
-        self.recipes = {}  # value -> (op, x, y)
-        for v, (_c, op, a, b) in pool.items():
-            if op is not None:
-                self.recipes[v] = (op, a, b)
+    def __init__(self, uni, trace_values):
+        self.uni = uni
+        self.trace_values = trace_values
+        self.recipes = {}
         self.need_memo = {}
 
-    def set_target_recipes(self, target_recipe):
-        for t, r in target_recipe.items():
-            if r is not None:
-                self.recipes[t] = (r[1], r[2], r[3])
-            else:
-                self.recipes.pop(t, None)
+    def choose_initial(self, mode):
+        # 'bfs': prefer short BFS chains; 'trace': reproduce the reference.
+        for v, lst in self.uni.items():
+            pick = lst[0]
+            if mode == "trace" and v in self.trace_values:
+                for rec in lst:
+                    if rec in self.trace_values[v]:
+                        pick = rec
+                        break
+            self.recipes[v] = pick
 
-    def need(self, v, seen=None):
-        """Set of non-start values required to produce v (inclusive)."""
-        if v in self.need_memo:
-            return self.need_memo[v]
-        if seen is None:
-            seen = set()
+    def need(self, v):
+        m = self.need_memo
+        if v in m:
+            return m[v]
         r = self.recipes.get(v)
         if r is None:
             res = frozenset()
         else:
             _, x, y = r
-            res = set([v])
-            for p in (x, y):
-                if p in self.recipes or p in self.need_memo:
-                    res |= self.need(p)
-            res = frozenset(res)
-        self.need_memo[v] = res
+            res = self.need(x) | self.need(y) | frozenset([v])
+        m[v] = res
         return res
 
+    def closure(self, targets):
+        s = set()
+        for t in targets:
+            s |= self.need(t)
+        return s
 
-def emit_program(order, recipes, starts, nregs):
-    """Register-allocate and emit instructions for values in `order`.
+    def improve(self, values, rounds=4):
+        """Iteratively swap recipes to shrink the shared closure.
 
-    Returns list of [op, i, j, d] or None if allocation fails.
-    """
-    uses = {}
-    for v in order:
-        r = recipes.get(v)
-        if r is None:
-            continue
-        _, x, y = r
-        uses[x] = uses.get(x, 0) + 1
-        uses[y] = uses.get(y, 0) + 1
-    k = len(starts)
-    reg_of = {}
-    for i, v in enumerate(starts):
-        reg_of[v] = i
-    free = list(range(k, nregs))
-    free.reverse()
-    prog = []
-    for v in order:
-        r = recipes.get(v)
-        if r is None:
-            continue
-        op, x, y = r
-        if free:
-            d = free.pop()
-        else:
-            victim = None
-            for w, rg in reg_of.items():
-                if w in uses and uses[w] == 0 and w not in starts:
-                    victim = w
-                    d = rg
-                    break
-            if victim is None:
-                return None
-            del reg_of[victim]
-        ra = reg_of[x]
-        rb = reg_of[y]
-        prog.append([op, ra, rb, d])
-        reg_of[v] = d
-        for p in (x, y):
-            uses[p] -= 1
-            if uses[p] == 0 and p not in starts:
-                rg = reg_of.get(p)
-                if rg is not None and rg >= k:
-                    free.append(rg)
-                    # value stays counted; register reused later
-    return prog
+        Keeps a snapshot of the best closure seen so swaps that would
+        locally help but globally hurt are rolled back at the end.
+        """
+        best_recipes = None
+        best_size = None
+        for _ in range(rounds):
+            self.need_memo = {}
+            S = self.closure(values)
+            size = len(S)
+            if best_size is None or size < best_size:
+                best_size = size
+                best_recipes = dict(self.recipes)
+            improved = False
+            order = sorted(S, key=lambda v: -len(self.need(v)))
+            for v in order:
+                alts = self.uni.get(v)
+                if not alts or len(alts) == 1:
+                    continue
+                cur = self.recipes[v]
+                cur_size = len(self.need(cur[1]) | self.need(cur[2]))
+                best = cur
+                best_size_local = cur_size
+                for rec in alts:
+                    sz = len(self.need(rec[1]) | self.need(rec[2]))
+                    if sz < best_size_local:
+                        best = rec
+                        best_size_local = sz
+                if best is not cur:
+                    self.recipes[v] = best
+                    self.need_memo = {}
+                    improved = True
+            if not improved:
+                break
+        self.need_memo = {}
+        final = len(self.closure(values))
+        if best_size is not None and final > best_size:
+            self.recipes = best_recipes
+            self.need_memo = {}
 
 
-def topo_order(targets, recipes, starts):
-    """DFS emission order: parents before children, lazily scheduled."""
+def topo_order(roots, recipes, starts):
     startset = set(starts)
     order = []
     done = set()
@@ -301,77 +336,67 @@ def topo_order(targets, recipes, starts):
         visit(y)
         order.append(v)
 
-    for t in targets:
+    for t in roots:
         visit(t)
     return order
 
 
-def solve(pz):
-    starts = pz["start"]
-    tset_all = set(starts)
-    targets = [t for t in dict.fromkeys(pz["targets"]) if t not in tset_all]
-    limit = pz["limit"]
-    nregs = pz["nregs"]
-    for caps, extra_sweeps in ((CAPS4, 2), (CAPS5, 4)):
-        pool = build_pool(starts, limit, targets, caps)
-        tc, store = relax_targets(targets, pool)
-        if any(tc[t] is INF for t in targets):
+def emit_program(order, recipes, starts, nregs):
+    uses = {}
+    for v in order:
+        r = recipes.get(v)
+        if r is None:
             continue
-        asm = Assembler(pool, targets)
-        # greedy marginal selection of per-target recipes
-        choice = {}
-        for t in targets:
-            choice[t] = store[t][0] if store[t] else None
-        for _pass in range(extra_sweeps + 1):
-            asm.set_target_recipes(choice)
-            asm.need_memo = {}
-            S = set()
-            for t in targets:
-                S |= asm.need(t)
-            improved = False
-            for t in sorted(targets, key=lambda t: -len(asm.need(t))):
-                cur = choice[t]
-                cur_marg = None
-                if cur is not None:
-                    cur_marg = len(asm.need(cur[2]) | asm.need(cur[3]))
-                best = cur
-                best_marg = cur_marg if cur_marg is not None else INF
-                for cand in store[t]:
-                    m = len(asm.need(cand[2]) | asm.need(cand[3]))
-                    if m < best_marg or (m == best_marg and cand[0] < (cur[0] if cur else INF)):
-                        best = cand
-                        best_marg = m
-                if best is not cur:
-                    improved = True
-                choice[t] = best
-            if not improved:
-                break
-        asm.set_target_recipes(choice)
-        asm.need_memo = {}
-        S = set()
-        for t in targets:
-            S |= asm.need(t)
-        order = topo_order(targets, asm.recipes, starts)
-        prog = emit_program(order, asm.recipes, starts, nregs)
-        if prog is None:
+        _, x, y = r
+        uses[x] = uses.get(x, 0) + 1
+        uses[y] = uses.get(y, 0) + 1
+    k = len(starts)
+    reg_of = {}
+    for i, v in enumerate(starts):
+        reg_of[v] = i
+    free = [r for r in range(k, nregs)]
+    free.reverse()
+    prog = []
+    for v in order:
+        r = recipes.get(v)
+        if r is None:
             continue
-        seen_vals, err = simulate_ref(starts, prog, limit, nregs)
-        if err is None and not (set(pz["targets"]) - seen_vals):
-            return {"id": pz["id"], "n": len(prog), "program": prog}
-    return None
+        op, x, y = r
+        if free:
+            d = free.pop()
+        else:
+            d = None
+            for w in list(reg_of):
+                if w in starts:
+                    continue
+                if uses.get(w, 0) == 0:
+                    d = reg_of.pop(w)
+                    break
+            if d is None:
+                return None
+        prog.append([op, reg_of[x], reg_of[y], d])
+        reg_of[v] = d
+        for p in (x, y):
+            if p in uses:
+                uses[p] -= 1
+                if uses[p] == 0 and p not in starts:
+                    rg = reg_of.pop(p, None)
+                    if rg is not None and rg >= k:
+                        free.append(rg)
+    return prog
 
 
 def simulate_ref(starts, program, limit, nregs):
-    """Local copy of the referee loop (kept in sync with validate.py)."""
     regs = [0] * nregs
     seen = set()
     for i, v in enumerate(starts):
         regs[i] = v
         seen.add(v)
-    for op, a, b, d in program:
+    for idx, (op, a, b, d) in enumerate(program):
         x, y = regs[a], regs[b]
         if x == 0 or y == 0:
-            return None, "undefined register"
+            return None, "undefined register idx=%d op=%s a=%d b=%d ra=%d rb=%d" % (
+                idx, op, a, b, regs[a], regs[b])
         if op == "+":
             v = x + y
         elif op == "-":
@@ -380,19 +405,62 @@ def simulate_ref(starts, program, limit, nregs):
             v = x * y
         elif op == "/":
             if x % y != 0:
-                return None, "inexact division"
+                return None, "inexact division idx=%d x=%d y=%d" % (idx, x, y)
             v = x // y
         else:
             return None, "bad op"
         if not (1 <= v <= limit):
-            return None, "out of range"
+            return None, "out of range idx=%d op=%s x=%d y=%d v=%d limit=%d d=%d regs=%s" % (
+                idx, op, x, y, v, limit, d, regs[:16])
         regs[d] = v
         seen.add(v)
     return seen, None
 
 
+def solve(pz, ref_prog):
+    starts = pz["start"]
+    limit = pz["limit"]
+    nregs = pz["nregs"]
+    uni, targets, trace, cheap = build_universe(pz, ref_prog)
+    missing = [t for t in targets if t not in uni]
+    if missing:
+        return None, "targets missing from universe: %d" % len(missing)
+    best = None
+    for mode in ("trace", "bfs"):
+        asm = Assembler(uni, trace)
+        asm.choose_initial(mode)
+        asm.improve(targets, rounds=4)
+        # enrich closure values with one-op completions, then re-improve
+        S = asm.closure(targets)
+        enrich(uni, list(S) + targets, cheap, limit)
+        asm.improve(targets, rounds=4)
+        orderings = [
+            list(targets),
+            sorted(targets, key=lambda t: -len(asm.need(t))),
+            sorted(targets),
+        ]
+        for roots in orderings:
+            order = topo_order(roots, asm.recipes, starts)
+            prog = emit_program(order, asm.recipes, starts, nregs)
+            if prog is None:
+                continue
+            seen, err = simulate_ref(starts, prog, limit, nregs)
+            if err is not None or (set(pz["targets"]) - seen):
+                continue
+            if best is None or len(prog) < best["n"]:
+                best = {"id": pz["id"], "n": len(prog), "program": prog}
+            break
+    if best is None or (ref_prog and len(ref_prog) < best["n"]):
+        if ref_prog:
+            return {"id": pz["id"], "n": len(ref_prog),
+                    "program": [list(i) for i in ref_prog]}, "fallback: reference"
+        return None, "no valid emission"
+    return best, None
+
+
+# ----------------------------------------------------------------- I/O
+
 def load_puzzles(path):
-    import csv
     out = {}
     with open(path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -406,19 +474,31 @@ def load_puzzles(path):
     return out
 
 
+def load_reference(path):
+    out = {}
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            out[row["id"]] = json.loads(row["program"])
+    return out
+
+
 if __name__ == "__main__":
     path = sys.argv[1] if len(sys.argv) > 1 else "puzzles.csv"
-    ids = sys.argv[2:] or None
     puzzles = load_puzzles(path)
-    sel = [puzzles[i] for i in ids] if ids else list(puzzles.values())
-    # default smoke test: first 25 puzzles
-    sel = sel[:25] if not ids else sel
+    ref = load_reference("submission.csv")
+    ids = sys.argv[2:] or sorted(puzzles)[:25]
     tot = 0
-    for pz in sel:
-        r = solve(pz)
+    ref_tot = 0
+    for pid in ids:
+        pz = puzzles[pid]
+        r, reason = solve(pz, ref.get(pid) or [])
+        rn = len(ref.get(pid) or [])
+        ref_tot += rn
         if r is None:
-            print("%s: FAILED" % pz["id"])
+            print("%s: FAILED (%s)" % (pid, reason))
         else:
             tot += r["n"]
-            print("%s: n=%d targets=%d" % (pz["id"], r["n"], len(pz["targets"])))
-    print("puzzles=%d total=%d avg=%.2f" % (len(sel), tot, tot / max(1, len(sel))))
+            tag = " (fallback ref)" if reason else ""
+            print("%s: n=%d (ref %d) targets=%d%s" % (pid, r["n"], rn, len(pz["targets"]), tag))
+    print("puzzles=%d new_total=%d ref_total=%d avg=%.2f ref_avg=%.2f"
+          % (len(ids), tot, ref_tot, tot / max(1, len(ids)), ref_tot / max(1, len(ids))))

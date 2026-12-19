@@ -46,8 +46,34 @@ From a fresh checkout with `santa-2026.zip` present:
    the candidate submissions into `submission.csv`.
 3. Verify with `python validate.py work/puzzles.csv submission.csv`.
 
-Once `runall3.py` is restored, the full pipeline is: run `python runall3.py`
-repeatedly until it prints 1000 solved puzzles, then `python build2.py`.
+Search pipeline (the current source of improvements):
+
+- `runall3.py` / `solver3.py` - reference-guided re-planner: replays the
+  current best submission into value-level recipes, merges in a BFS value
+  pool, enriches closure values with one-op completions, then iteratively
+  re-picks recipes to shrink the shared closure; emits with a liveness-aware
+  register allocator and replay-validates. Results land in `res3/` and are
+  folded into `submission.csv` by `build2.py`. Never worse than the
+  reference program per puzzle.
+- `ElfCalculator/` (vendored clone of the public cakgwu/ElfCalculator
+  toolkit; ignored by Git, reproducible via clone) - portfolio search with
+  per-puzzle time budgets:
+
+  ```
+  cd ElfCalculator
+  copy ..\work\puzzles.csv data\  (+ sample_submission.csv)
+  python main.py merge ..\submission.csv
+  python main.py solve --seconds 60
+  python main.py polish
+  python main.py reopt --seconds 30
+  python main.py validate
+  python main.py export
+  copy submissions\submission.csv ..\candidates_elfcalc.csv
+  ```
+
+  then from the repo root fold it in with `python build2.py
+  candidates_elfcalc.csv` and validate again.
+
 
 ## Score history
 

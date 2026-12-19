@@ -14,3 +14,6 @@ santa-2026.zip
 work/
 
 # NOTE: submission.csv (final merged submission) is tracked on purpose.
+
+# Vendored external solver clone (reproducible: git clone cakgwu/ElfCalculator)
+ElfCalculator/
