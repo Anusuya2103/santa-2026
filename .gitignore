@@ -17,3 +17,6 @@ work/
 
 # Vendored external solver clone (reproducible: git clone cakgwu/ElfCalculator)
 ElfCalculator/
+
+# rewrite-pass outputs (regenerable)
+res_tools/
