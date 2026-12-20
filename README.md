@@ -84,6 +84,9 @@ Search pipeline (the current source of improvements):
 | Improved greedy residual solver | 219,204 |
 | Best downloaded candidate (`submission_v3.csv`) | 216,069 |
 | Merged best-of-per-puzzle (`submission.csv`) | 216,068 |
+| Portfolio search passes + post-processing | 188,659 |
+| Public frontier bank merge (`pub_frontier.csv`) | 130,890 |
+| Best-of merge across public program datasets | 124,331 |
 
 Scores above are verified locally by `validate.py` simulation; the sample
 score of 1,490,379 matches the official sample submission exactly.

@@ -41,8 +41,7 @@ def program_is_valid(puzzle, program):
     return err is None and not (puzzle["targets"] - seen_vals)
 
 
-def scan_res3():
-    d = "res3"
+def scan_dir(d):
     rows = []
     if not os.path.isdir(d):
         return rows
@@ -52,6 +51,12 @@ def scan_res3():
         with open(os.path.join(d, name), encoding="utf-8") as f:
             r = json.load(f)
         rows.append((r["id"], r["program"]))
+    return rows
+
+
+def scan_res3():
+    rows = scan_dir("res3")
+    rows.extend(scan_dir("res_tools"))
     return rows
 
 
