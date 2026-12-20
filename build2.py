@@ -60,6 +60,11 @@ def main():
     paths = sorted(glob.glob(os.path.join(CANDIDATE_DIR, "*.csv"))) + sys.argv[1:]
     best = {}  # pid -> (len, program)
     sources = []
+    # always include the current output so merges can never regress
+    if os.path.exists(OUTPUT):
+        with open(OUTPUT, newline="", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                sources.append((row["id"], json.loads(row["program"])))
     for path in paths:
         with open(path, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
